@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI Document Q&A Assistant</title>
+  <style>
+    :root {
+      --bg: #0d1117;
+      --card: #161b22;
+      --border: #30363d;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --success: #3fb950;
+      --error: #f85149;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background-color: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      justify-content: center;
+      padding: 40px 16px;
+    }
+
+    .container {
+      width: 100%;
+      max-width: 760px;
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+
+    header h1 {
+      font-size: 1.8rem;
+      margin-bottom: 6px;
+    }
+
+    header p {
+      color: var(--muted);
+      font-size: 0.95rem;
+    }
+
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .card h2 {
+      font-size: 1.05rem;
+      font-weight: 600;
+    }
+
+    .row {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    input[type="file"],
+    input[type="text"] {
+      flex: 1;
+      min-width: 220px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 10px 12px;
+      border-radius: 8px;
+      font-size: 0.95rem;
+    }
+
+    input[type="text"]:focus {
+      outline: none;
+      border-color: var(--accent);
+    }
+
+    button {
+      background: var(--accent);
+      color: #ffffff;
+      border: none;
+      padding: 10px 18px;
+      border-radius: 8px;
+      font-size: 0.95rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s ease;
+    }
+
+    button:hover { background: var(--accent-hover); }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    .status {
+      font-size: 0.9rem;
+      min-height: 20px;
+    }
+
+    .status.success { color: var(--success); }
+    .status.error { color: var(--error); }
+    .status.muted { color: var(--muted); }
+
+    .answer-box {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 16px;
+      line-height: 1.6;
+      white-space: pre-wrap;
+      display: none;
+    }
+
+    .sources {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 4px;
+    }
+
+    .badge {
+      background: rgba(59, 130, 246, 0.15);
+      border: 1px solid rgba(59, 130, 246, 0.4);
+      color: #93c5fd;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 0.8rem;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>AI Document Q&amp;A Assistant</h1>
+      <p>Upload a PDF and ask grounded questions with exact page citations (FastAPI • ChromaDB • Gemini)</p>
+    </header>
+
+    <section class="card">
+      <h2>1. Upload PDF Document</h2>
+      <div class="row">
+        <input type="file" id="pdfInput" accept=".pdf" />
+        <button id="uploadBtn" onclick="uploadPDF()">Upload &amp; Index</button>
+      </div>
+      <div id="uploadStatus" class="status muted"></div>
+    </section>
+
+    <section class="card">
+      <h2>2. Ask a Question</h2>
+      <div class="row">
+        <input
+          type="text"
+          id="questionInput"
+          placeholder="Ask anything from your uploaded PDF..."
+        />
+        <button id="askBtn" onclick="askQuestion()">Ask</button>
+      </div>
+      <div id="askStatus" class="status muted"></div>
+      <div id="answerBox" class="answer-box"></div>
+      <div id="sourcesBox" class="sources"></div>
+    </section>
+  </div>
+
+  <script>
+    const questionInput = document.getElementById("questionInput");
+    questionInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") askQuestion();
+    });
+
+    async function uploadPDF() {
+      const fileInput = document.getElementById("pdfInput");
+      const statusEl = document.getElementById("uploadStatus");
+      const btn = document.getElementById("uploadBtn");
+
+      if (!fileInput.files.length) {
+        statusEl.className = "status error";
+        statusEl.textContent = "Please choose a PDF file first.";
+        return;
+      }
+
+      const formData = new FormData();
+      formData.append("file", fileInput.files[0]);
+
+      btn.disabled = true;
+      statusEl.className = "status muted";
+      statusEl.textContent = "Extracting text and indexing chunks into ChromaDB...";
+
+      try {
+        const res = await fetch("/upload", { method: "POST", body: formData });
+        const data = await res.json();
+
+        if (!res.ok) {
+          throw new Error(data.detail || "Upload failed.");
+        }
+
+        statusEl.className = "status success";
+        statusEl.textContent = data.message;
+      } catch (err) {
+        statusEl.className = "status error";
+        statusEl.textContent = err.message;
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function askQuestion() {
+      const statusEl = document.getElementById("askStatus");
+      const answerBox = document.getElementById("answerBox");
+      const sourcesBox = document.getElementById("sourcesBox");
+      const btn = document.getElementById("askBtn");
+      const question = questionInput.value.trim();
+
+      if (!question) {
+        statusEl.className = "status error";
+        statusEl.textContent = "Please type a question.";
+        return;
+      }
+
+      btn.disabled = true;
+      statusEl.className = "status muted";
+      statusEl.textContent = "Searching vector store and generating grounded answer...";
+      answerBox.style.display = "none";
+      sourcesBox.innerHTML = "";
+
+      try {
+        const res = await fetch("/ask", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ question }),
+        });
+        const data = await res.json();
+
+        if (!res.ok) {
+          throw new Error(data.detail || "Request failed.");
+        }
+
+        statusEl.textContent = "";
+        answerBox.textContent = data.answer;
+        answerBox.style.display = "block";
+
+        if (data.sources && data.sources.length) {
+          data.sources.forEach((src) => {
+            const badge = document.createElement("span");
+            badge.className = "badge";
+            badge.textContent = "Source: " + src;
+            sourcesBox.appendChild(badge);
+          });
+        }
+      } catch (err) {
+        statusEl.className = "status error";
+        statusEl.textContent = err.message;
+      } finally {
+        btn.disabled = false;
+      }
+    }
+  </script>
+</body>
+</html>
