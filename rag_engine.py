@@ -8,16 +8,18 @@ from google.genai import types, errors
 
 load_dotenv()
 
-ai_client = genai.Client()
+# Enforce a 15-second timeout (in milliseconds) so requests do not hang indefinitely
+ai_client = genai.Client(http_options=types.HttpOptions(timeout=15_000))
 
 chroma_client = chromadb.PersistentClient(path="./chroma_db")
 collection = chroma_client.get_or_create_collection(name="documents")
 
-# Ordered fallback chain: if the primary model hits 503/429, try the next one automatically
+# Fastest free-tier models first, each paired with its lowest supported thinking_level
+# (Note: gemini-3.8-flash supports LOW/MEDIUM/HIGH, not MINIMAL)
 MODEL_FALLBACKS = [
-    "gemini-3.8-flash",
-    "gemini-3.5-flash-lite",
-    "gemini-4-hydrogen",
+    ("gemini-3.5-flash-lite", types.ThinkingLevel.MINIMAL),
+    ("gemini-helium", types.ThinkingLevel.MINIMAL),
+    ("gemini-3.8-flash", types.ThinkingLevel.LOW),
 ]
 
 
@@ -35,8 +37,7 @@ def chunk_text(text: str, chunk_size: int = 500, overlap: int = 50) -> list[str]
 
 
 def ingest_pdf(file_path: str, filename: str) -> int:
-    """Extract text page-by-page from a PDF, replace old chunks for the same file, and index."""
-    # Prevent duplicate chunks if the user uploads the same PDF again
+    """Extract text page-by-page from a PDF, replace old chunks for that file, and index."""
     if collection.count() > 0:
         collection.delete(where={"source": filename})
 
@@ -59,34 +60,43 @@ def ingest_pdf(file_path: str, filename: str) -> int:
 
 
 def _generate_with_fallback(prompt: str, system_instruction: str) -> tuple[str, str]:
-    """Call Gemini with retry and automatic model fallback on 503/429 spikes."""
+    """Call Gemini with a hard timeout and fast fallback across free-tier models."""
     last_error = None
 
-    for model_name in MODEL_FALLBACKS:
-        for attempt in range(2):
-            try:
-                response = ai_client.models.generate_content(
-                    model=model_name,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        system_instruction=system_instruction,
-                        temperature=0.2,
+    for model_name, thinking_level in MODEL_FALLBACKS:
+        t0 = time.perf_counter()
+        try:
+            print(f"[INFO] Trying {model_name} (thinking={thinking_level})...")
+            response = ai_client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_instruction,
+                    thinking_config=types.ThinkingConfig(
+                        thinking_level=thinking_level
                     ),
-                )
-                return response.text, model_name
-            except errors.APIError as e:
-                last_error = e
-                is_transient = getattr(e, "code", None) in (429, 500, 503) or any(
-                    code in str(e) for code in ("429", "503", "UNAVAILABLE")
-                )
-                if is_transient:
-                    print(f"[WARN] {model_name} busy (attempt {attempt + 1}): {e}")
-                    time.sleep(1.5 * (attempt + 1))
-                    continue
-                raise  # Non-transient error (e.g. bad API key) should fail fast
+                ),
+            )
+            elapsed = time.perf_counter() - t0
+            print(f"[OK] {model_name} answered in {elapsed:.1f}s")
+            return response.text, model_name
+        except Exception as e:
+            elapsed = time.perf_counter() - t0
+            last_error = e
+            err_text = str(e).lower()
+            err_type = type(e).__name__.lower()
+            is_transient = (
+                (isinstance(e, errors.APIError) and getattr(e, "code", None) in (429, 500, 503, 504))
+                or any(k in err_text for k in ("429", "503", "504", "unavailable", "deadline_exceeded", "timed out", "timeout"))
+                or "timeout" in err_type
+            )
+            if is_transient:
+                print(f"[WARN] {model_name} failed/timed out after {elapsed:.1f}s: {e}")
+                continue
+            raise
 
     raise RuntimeError(
-        "All Gemini models are temporarily busy due to high traffic. Please try again in a few seconds."
+        "All Gemini models timed out or are busy right now. Please try again in a few seconds."
     ) from last_error
 
 
@@ -99,8 +109,9 @@ def ask_document(question: str) -> dict:
             "sources": [],
         }
 
-    top_k = min(3, total_stored)
-    results = collection.query(query_texts=[question], n_results=top_k)
+    t_db = time.perf_counter()
+    results = collection.query(query_texts=[question], n_results=min(3, total_stored))
+    print(f"[INFO] ChromaDB search took {time.perf_counter() - t_db:.2f}s")
 
     docs = results["documents"][0] if results["documents"] else []
     metas = results["metadatas"][0] if results["metadatas"] else []
